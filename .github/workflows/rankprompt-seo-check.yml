@@ -1,0 +1,110 @@
+# Rank Prompt SEO/AEO page check for GitHub Actions.
+#
+# Place at .github/workflows/rankprompt-seo-check.yml. Calls the public Rank
+# Prompt API (POST /v1/page-audit) for each URL, comments the score + top
+# recommendations on pull requests, and (optionally) fails when a page scores
+# below a threshold.
+#
+# Setup:
+#   1. Mint an API key with the `read:audit` scope (active API subscription +
+#      credits; each audit costs 1 credit).
+#   2. Add it as a repository secret named RANKPROMPT_API_KEY.
+#   3. Edit AUDIT_URLS below to the pages you want checked.
+
+name: Rank Prompt SEO Check
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  seo-check:
+    runs-on: ubuntu-latest
+    env:
+      AUDIT_URLS: "https://birminghamflow.com https://birminghamflow.com/about https://birminghamflow.com/contact"
+      FAIL_BELOW: "70" # minimum acceptable score (0-100); 0 never fails the build
+      RANKPROMPT_API_BASE: "https://api.rankprompt.com"
+    steps:
+      - name: Audit pages with Rank Prompt
+        id: audit
+        env:
+          RANKPROMPT_API_KEY: ${{ secrets.RANKPROMPT_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RANKPROMPT_API_KEY:-}" ]; then
+            echo "::error::RANKPROMPT_API_KEY secret is not set."
+            exit 1
+          fi
+
+          # One call audits every URL; domain-level checks (robots/sitemap/llms.txt/SSL) are
+          # deduped server-side. The Idempotency-Key (required on POST) is stable per run, so a
+          # re-run replays the cached response instead of re-charging.
+          urls_json=$(printf '%s' "$AUDIT_URLS" | jq -R 'split(" ") | map(select(length > 0))')
+          body=$(jq -n --argjson urls "$urls_json" --arg rid "gh-${GITHUB_RUN_ID}" \
+            '{urls: $urls, request_id: $rid}')
+
+          resp=$(curl -sS -w "\n%{http_code}" -X POST "$RANKPROMPT_API_BASE/v1/page-audit" \
+            -H "Authorization: Bearer $RANKPROMPT_API_KEY" \
+            -H "Content-Type: application/json" \
+            -H "Idempotency-Key: gh-${GITHUB_RUN_ID}" \
+            -d "$body")
+          code=$(echo "$resp" | tail -n1)
+          payload=$(echo "$resp" | sed '$d')
+
+          if [ "$code" != "200" ]; then
+            msg=$(echo "$payload" | jq -r '.error.message // "request failed"')
+            echo "::error::Page audit failed ($code): $msg"
+            exit 1
+          fi
+
+          charged=$(echo "$payload" | jq -r '.credits_charged')
+          summary="## Rank Prompt SEO/AEO check\n\n_Credits charged: ${charged}_\n\n"
+          while IFS= read -r line; do
+            summary="${summary}${line}\n"
+          done < <(echo "$payload" | jq -r '
+            .results[] |
+            if .ok then
+              "### \(.url)\n**Score: \(.score)/100** (passed: \(.passed))\n" +
+              ([.recommendations[:5][] | "- **\(.severity)** (\(.category)): \(.message)"] | join("\n"))
+            else
+              "### \(.url)\n- Not audited: \(.error)"
+            end')
+
+          worst=$(echo "$payload" | jq -r '[.results[] | select(.ok) | .score] | min // empty')
+          echo "worst_score=$worst" >> "$GITHUB_OUTPUT"
+          printf "%b" "$summary" > rankprompt-summary.md
+          printf "%b" "$summary" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment results on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('rankprompt-summary.md', 'utf8');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+
+      - name: Fail below threshold
+        if: ${{ env.FAIL_BELOW != '0' }}
+        run: |
+          worst="${{ steps.audit.outputs.worst_score }}"
+          if [ -z "$worst" ]; then
+            echo "::error::No pages were audited successfully (check the API key, credits and URLs)."
+            exit 1
+          fi
+          if [ "$worst" -lt "${FAIL_BELOW}" ]; then
+            echo "::error::Lowest page score ($worst) is below the threshold (${FAIL_BELOW})."
+            exit 1
+          fi
+          echo "All pages scored at or above ${FAIL_BELOW} (lowest: $worst)."
